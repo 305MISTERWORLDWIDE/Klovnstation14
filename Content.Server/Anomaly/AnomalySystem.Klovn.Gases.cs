@@ -46,7 +46,7 @@ public sealed partial class AnomalySystem
     }
 
     [SubscribeLocalEvent]
-    private void OnGasConsumerShutdown(EntityUid uid, AnomalyGasConsumerComponent component, ComponentShutdown args)
+    private void OnGasConsumerShutdown(EntityUid uid, AnomalyGasConsumerComponent component, ref ComponentShutdown args)
     {
         _processingCache.Remove(uid);
     }
@@ -63,7 +63,7 @@ public sealed partial class AnomalySystem
             }
 
             state.Accumulator += frameTime;
-            var interval = Math.Clamp(consumer.UpdateInterval, 0.5f, 2.0f);
+            var interval = Math.Clamp((float)consumer.UpdateInterval.TotalSeconds, 0.5f, 2.0f);
 
             if (state.Accumulator < interval)
                 continue;

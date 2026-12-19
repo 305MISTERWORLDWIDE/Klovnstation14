@@ -59,6 +59,13 @@ public abstract partial class SharedStackSystem
         if (recipient.Comp.StackTypeId != donor.Comp.StackTypeId)
             return false;
 
+        // KS14 start: let whatever tracks units of a stack refuse a merge
+        var canMergeEvent = new Content.Shared._KS14.Stacks.KsCanMergeStacksEvent(donor.Owner, recipient.Owner);
+        RaiseLocalEvent(recipient.Owner, ref canMergeEvent);
+        if (canMergeEvent.Cancelled)
+            return false;
+        // KS14 end
+
         // The most we can transfer
         transferred = Math.Min(donor.Comp.Count, GetAvailableSpace(recipient.Comp));
         if (transferred <= 0)
@@ -67,6 +74,11 @@ public abstract partial class SharedStackSystem
         // transfer only as much as we want
         if (amount > 0)
             transferred = Math.Min(transferred, amount.Value);
+
+        // KS14 start: let whatever tracks units of a stack follow them to the other stack
+        var transferEvent = new Content.Shared._KS14.Stacks.KsStackTransferEvent(donor.Owner, recipient.Owner, transferred);
+        RaiseLocalEvent(recipient.Owner, ref transferEvent);
+        // KS14 end
 
         SetCount(donor, donor.Comp.Count - transferred);
         SetCount(recipient, recipient.Comp.Count + transferred);

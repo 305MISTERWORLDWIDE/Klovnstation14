@@ -10,6 +10,7 @@ using Content.Client.Chemistry.UI;
 using Content.IntegrationTests.Fixtures;
 using Content.IntegrationTests.Fixtures.Attributes;
 using Content.Shared._KS14.CCVar;
+using Content.Shared._KS14.Chemistry.ChemMaster;
 using Content.Shared.Chemistry;
 using Content.Shared.Chemistry.Reagent;
 using Content.Shared.FixedPoint;
@@ -25,8 +26,8 @@ using Robust.UnitTesting.Pool;
 namespace Content.IntegrationTests.Tests._KS14.UserInterface;
 
 /// <summary>
-///     The reagent dispenser's and the ChemMaster's BUIs open the tgui window under the tgui theme and the stock one
-///         otherwise, and each tgui window's controls send what the stock window's do.
+///     The reagent dispenser's and the ChemMaster's BUIs open the tgui window under both themes,
+///         and each tgui window's controls send what the stock window's do.
 /// </summary>
 [TestOf(typeof(KsTguiReagentDispenserWindow))]
 public sealed class KsTguiChemWindowTest : GameTest
@@ -64,10 +65,10 @@ public sealed class KsTguiChemWindowTest : GameTest
         await Client.WaitAssertion(() =>
         {
             var windows = Client.ResolveDependency<IUserInterfaceManager>().WindowRoot.Children.ToList();
-            Assert.That(windows.OfType<KsTguiReagentDispenserWindow>().Any(), Is.EqualTo(tgui));
-            Assert.That(windows.OfType<ReagentDispenserWindow>().Any(), Is.EqualTo(!tgui));
-            Assert.That(windows.OfType<KsTguiChemMasterWindow>().Any(), Is.EqualTo(tgui));
-            Assert.That(windows.OfType<ChemMasterWindow>().Any(), Is.EqualTo(!tgui));
+            Assert.That(windows.OfType<KsTguiReagentDispenserWindow>().Any(), Is.True);
+            Assert.That(windows.OfType<ReagentDispenserWindow>().Any(), Is.False);
+            Assert.That(windows.OfType<KsTguiChemMasterWindow>().Any(), Is.True);
+            Assert.That(windows.OfType<ChemMasterWindow>().Any(), Is.False);
         });
     }
 
@@ -250,6 +251,68 @@ public sealed class KsTguiChemWindowTest : GameTest
             Assert.That(log.Skip(10).All(entry => entry.EndsWith("True")), Is.True, "The buffer's rows come from the buffer.");
             Assert.That(log[0], Is.EqualTo($"reagent {water.Prototype} {ChemMasterReagentAmount.U1} False"));
             Assert.That(log[9], Does.Contain(ChemMasterReagentAmount.All.ToString()));
+            window.Dispose();
+        });
+    }
+
+    /// <summary>
+    ///     The stock window relabels the container in the input slot, and sends the output fields the player changes
+    ///         for the machine to remember, as the tgui one does.
+    /// </summary>
+    [Test]
+    public async Task StockChemMasterWindowRelabelsAndRemembers()
+    {
+        ChemMasterWindow window = null!;
+        var log = new List<string>();
+
+        await Client.WaitPost(() =>
+        {
+            window = new ChemMasterWindow();
+            window.OnKsRelabel += label => log.Add($"relabel {label}");
+            window.OnKsRemember += (field, amount, label) => log.Add($"remember {field} {amount} {label}");
+
+            var input = new ContainerInfo("beaker", FixedPoint2.New(30), FixedPoint2.New(100))
+            {
+                Reagents = [new ReagentQuantity(WaterReagent.Id, FixedPoint2.New(30))],
+            };
+            var state = new ChemMasterBoundUserInterfaceState(
+                ChemMasterMode.Transfer,
+                ChemMasterSortingType.None,
+                input,
+                null,
+                [new ReagentQuantity(WaterReagent.Id, FixedPoint2.New(10))],
+                FixedPoint2.New(10),
+                selectedPillType: 0,
+                pillDosageLimit: 50,
+                updateLabel: false,
+                ChemMasterDrawSource.Internal,
+                valveOpen: false)
+            {
+                KsInputLabel = "acid",
+            };
+            window.UpdateState(state);
+        });
+
+        await Client.WaitPost(() =>
+        {
+            Assert.That(window.KsRelabelRow.Visible, Is.True, "A container in the input slot can be relabelled.");
+            Assert.That(window.KsRelabelLineEdit.Text, Is.EqualTo("acid"), "The box shows the container's label.");
+
+            window.KsRelabelLineEdit.Text = "base";
+            Press(window.KsRelabelButton);
+            Assert.That(log, Is.EqualTo(new[] { "relabel base" }));
+
+            // The player's own edit is remembered, but a value the server shows is not echoed back.
+            log.Clear();
+            window.PillDosage.Value = 7;
+            Assert.That(log, Is.EqualTo(new[] { $"remember {KsChemMasterRememberField.PillDosage} 7 " }));
+
+            log.Clear();
+            window.UpdateState(new ChemMasterBoundUserInterfaceState(
+                ChemMasterMode.Transfer, ChemMasterSortingType.None, null, null, [], FixedPoint2.Zero,
+                selectedPillType: 0, pillDosageLimit: 50, updateLabel: false, ChemMasterDrawSource.Internal, valveOpen: false));
+            Assert.That(window.KsRelabelRow.Visible, Is.False, "With nothing in the input slot there is nothing to relabel.");
+            Assert.That(log, Is.Empty);
             window.Dispose();
         });
     }

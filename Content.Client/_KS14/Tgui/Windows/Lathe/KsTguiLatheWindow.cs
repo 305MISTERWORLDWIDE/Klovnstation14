@@ -23,8 +23,8 @@ namespace Content.Client._KS14.Tgui.Windows.Lathe;
 ///             <item>tg's Fabricator, for every lathe but the autolathe: the browser with the queue in a column of its own,
 ///                 and the material bar along the bottom.</item>
 ///             <item>tg's Autolathe, for a lathe with <see cref="KsTguiAutolatheLayoutComponent"/>: a Total Materials section on
-///                 top, then the browser, 670 wide as tg's window is. The queue goes under the designs, in a section that is
-///                 there only while something is printing or waiting, so the designs keep the width.</item>
+///                 top, then the browser with the queue in its column as the Fabricator has it. Wider than tg's 670, which has no
+///                 queue: under the designs it took their height, and only while it had something in it.</item>
 ///         </list>
 /// </summary>
 public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
@@ -59,10 +59,15 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
     private readonly Label _queueEmptyLabel;
     private bool _isFabricating;
     private int _queuedBatches;
+    private readonly BoxContainer _queueBody;
+    private readonly BoxContainer _smelterBody;
+    private readonly KsTguiLabeledListItem _smelterPointsItem;
+    private bool _isSmelter;
     private readonly KsTguiMaterialList _materialsList;
 
     public event Action<BaseButton.ButtonEventArgs>? OnServerListButtonPressed;
     public event Action<string, int>? RecipeQueueAction;
+    public event Action<string>? KsRecipeRequestAction;
     public event Action<int>? QueueDeleteAction;
     public event Action<int>? QueueMoveUpAction;
     public event Action<int>? QueueMoveDownAction;
@@ -147,11 +152,25 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
         _queueEmptyLabel = new Label { Text = Loc.GetString("ks-tgui-lathe-queue-empty"), HorizontalAlignment = HAlignment.Center };
 
         _queueSection = new KsTguiSection { Title = Loc.GetString("lathe-menu-queue-title") };
-        var queueBody = new BoxContainer { Orientation = BoxContainer.LayoutOrientation.Vertical, VerticalExpand = true };
-        queueBody.AddChild(_fabricatingContainer);
-        queueBody.AddChild(_queueEmptyLabel);
-        queueBody.AddChild(new KsTguiScrollContainer { VerticalExpand = true, HScrollEnabled = false, Children = { _queueList } });
-        _queueSection.AddChild(queueBody);
+        _queueBody = new BoxContainer { Orientation = BoxContainer.LayoutOrientation.Vertical, VerticalExpand = true };
+        _queueBody.AddChild(_fabricatingContainer);
+        _queueBody.AddChild(_queueEmptyLabel);
+        _queueBody.AddChild(new KsTguiScrollContainer { VerticalExpand = true, HScrollEnabled = false, Children = { _queueList } });
+
+        // A smelter makes what it makes at once, so its queue is always empty: the section shows its mining points instead.
+        var smelterList = new KsTguiLabeledList();
+        _smelterPointsItem = smelterList.AddItem(Loc.GetString("ks-salvage-tablet-smelter-ui-unclaimed"), textColor: KsTguiPalettes.Good);
+        _smelterBody = new BoxContainer { Orientation = BoxContainer.LayoutOrientation.Vertical, VerticalExpand = true, SeparationOverride = 6, Visible = false };
+        _smelterBody.AddChild(smelterList);
+        // Rich text so it wraps: the queue column is only 250 wide.
+        var smelterHint = new RichTextLabel();
+        smelterHint.SetMessage(Loc.GetString("ks-salvage-tablet-smelter-ui-hint"), defaultColor: KsTguiPalettes.Label);
+        _smelterBody.AddChild(smelterHint);
+
+        var queueContents = new BoxContainer { Orientation = BoxContainer.LayoutOrientation.Vertical, VerticalExpand = true };
+        queueContents.AddChild(_queueBody);
+        queueContents.AddChild(_smelterBody);
+        _queueSection.AddChild(queueContents);
 
         // Materials: the Fabricator's bar along the bottom, or the Autolathe's Total Materials section on top.
         _materialsList = new KsTguiMaterialList();
@@ -174,11 +193,6 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
     }
 
     /// <summary>
-    ///     What the Autolathe layout's queue section keeps: the print notice, a row or two and the section around them.
-    /// </summary>
-    private const float QueueMinHeight = 150f;
-
-    /// <summary>
     ///     Which of the two layouts the window is in.
     /// </summary>
     public bool IsAutolatheLayout => _autolatheLayout;
@@ -189,7 +203,7 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
     public string? DesignsTitle => _designsSection.Title;
 
     /// <summary>
-    ///     Whether the build queue section is on show. The Autolathe layout hides it while the queue is empty.
+    ///     Whether the build queue section is on show. Both layouts always have it.
     /// </summary>
     public bool QueueShown => _queueSection.Visible;
 
@@ -199,6 +213,9 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
     /// </summary>
     private void ApplyLayout(bool autolathe)
     {
+        // Baron's taller header, once the window has been opened under it; 0 under tgui.
+        var baronExtra = Content.Client._KS14.BaronUI.KsBaronPortedWindowUIController.ExtraHeight(this);
+
         _autolatheLayout = autolathe;
 
         ContentsContainer.RemoveAllChildren();
@@ -210,44 +227,26 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
 
         var root = new BoxContainer { Orientation = BoxContainer.LayoutOrientation.Vertical, SeparationOverride = KsTguiSection.Gap, Margin = new Thickness(6f) };
 
+        // The queue is a column of its own in both layouts, beside the designs.
+        _queueSection.Fill = true;
+        _queueSection.MinWidth = 250f;
+        _queueSection.Visible = true;
+
+        var topRow = new BoxContainer { Orientation = BoxContainer.LayoutOrientation.Horizontal, VerticalExpand = true, SeparationOverride = KsTguiSection.Gap };
+        topRow.AddChild(_categoriesColumn);
+        topRow.AddChild(_designsSection);
+        topRow.AddChild(_queueSection);
+
+        MinSize = new Vector2(760f, 450f + baronExtra);
+        SetSize = new Vector2(940f, 600f + baronExtra);
+
         if (autolathe)
         {
-            // Autolathe.tsx is 670x600. The queue sits under the designs, so they keep the width: beside them they would be left
-            //      with less than half of it. It is only there while it has something to show.
-            MinSize = new Vector2(670f, 450f);
-            SetSize = new Vector2(670f, 600f);
-
-            _queueSection.Fill = false;
-            _queueSection.MinWidth = 0f;
-            _queueSection.MinHeight = QueueMinHeight;
-            _queueSection.Visible = _isFabricating || _queuedBatches > 0;
-
-            var designsColumn = new BoxContainer { Orientation = BoxContainer.LayoutOrientation.Vertical, HorizontalExpand = true, VerticalExpand = true, SeparationOverride = KsTguiSection.Gap };
-            designsColumn.AddChild(_designsSection);
-            designsColumn.AddChild(_queueSection);
-
-            var browser = new BoxContainer { Orientation = BoxContainer.LayoutOrientation.Horizontal, VerticalExpand = true, SeparationOverride = KsTguiSection.Gap };
-            browser.AddChild(_categoriesColumn);
-            browser.AddChild(designsColumn);
-
             root.AddChild(_materialSummary);
-            root.AddChild(browser);
+            root.AddChild(topRow);
         }
         else
         {
-            MinSize = new Vector2(760f, 450f);
-            SetSize = new Vector2(940f, 600f);
-
-            _queueSection.Fill = true;
-            _queueSection.MinWidth = 250f;
-            _queueSection.MinHeight = 0f;
-            _queueSection.Visible = true;
-
-            var topRow = new BoxContainer { Orientation = BoxContainer.LayoutOrientation.Horizontal, VerticalExpand = true, SeparationOverride = KsTguiSection.Gap };
-            topRow.AddChild(_categoriesColumn);
-            topRow.AddChild(_designsSection);
-            topRow.AddChild(_queueSection);
-
             root.AddChild(topRow);
             root.AddChild(_materialsSection);
         }
@@ -360,12 +359,13 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
         foreach (var (category, tabItem) in _categoryTabItems)
             tabItem.Count = categoryCounts.GetValueOrDefault(category);
 
-        const int quantity = 1;
-
         var sortedRecipesToShow = recipesToShow.OrderBy(_lathe.GetRecipeName);
 
         var oldChildCount = _recipeList.ChildCount;
         _entityManager.TryGetComponent(Entity, out LatheComponent? lathe);
+
+        // A click queues the lathe's default amount, as the stock menu's amount box started at: 1 but for the ore processor.
+        var quantity = Math.Max(1, lathe?.DefaultProductionAmount ?? 1);
 
         var idx = 0;
         foreach (var prototype in sortedRecipesToShow)
@@ -380,6 +380,8 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
             {
                 row = new KsTguiLatheRecipeRow(_lathe);
                 row.OnBuild += (recipeId, amount) => RecipeQueueAction?.Invoke(recipeId, amount);
+                row.OnRequest += recipeId => KsRecipeRequestAction?.Invoke(recipeId);
+                row.LatheUid = Entity;
                 _recipeList.AddChild(row);
             }
             else
@@ -387,6 +389,7 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
                 row = (KsTguiLatheRecipeRow)_recipeList.GetChild(idx);
             }
 
+            row.ClickAmount = quantity;
             row.SetRecipe(prototype, costs, canProduce, canProduceFive, canProduceTen, MaxPrints(prototype), () => GetRecipeDisplayControl(prototype));
             idx++;
         }
@@ -489,7 +492,6 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
     {
         _queuedBatches = queue.Count;
         RefreshQueueEmptyLabel();
-        RefreshQueueSection();
 
         var oldChildCount = _queueList.ChildCount;
 
@@ -532,16 +534,6 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
         }
     }
 
-    /// <summary>
-    ///     The notice is only true when the lathe is neither printing something nor holding a queue.
-    /// </summary>
-    private void RefreshQueueSection()
-    {
-        // The Autolathe layout shows the queue only while it has something in it; the other has a column for it.
-        if (_autolatheLayout)
-            _queueSection.Visible = _isFabricating || _queuedBatches > 0;
-    }
-
     private void RefreshQueueEmptyLabel()
     {
         _queueEmptyLabel.Visible = !_isFabricating && _queuedBatches == 0;
@@ -552,7 +544,6 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
         _fabricatingContainer.Visible = recipeProto != null;
         _isFabricating = recipeProto != null;
         RefreshQueueEmptyLabel();
-        RefreshQueueSection();
         if (recipeProto == null)
             return;
 
@@ -567,6 +558,19 @@ public sealed partial class KsTguiLatheWindow : FancyWindow, IKsLatheWindow
         }
 
         _fabricatingName.Text = _lathe.GetRecipeName(recipe);
+    }
+
+    public void KsSetSmelterPoints(int points)
+    {
+        if (!_isSmelter)
+        {
+            _isSmelter = true;
+            _queueSection.Title = Loc.GetString("ks-salvage-tablet-smelter-ui-title");
+            _queueBody.Visible = false;
+            _smelterBody.Visible = true;
+        }
+
+        _smelterPointsItem.Text = Loc.GetString("ks-salvage-tablet-number", ("number", points));
     }
 
     private Control GetRecipeDisplayControl(LatheRecipePrototype recipe)

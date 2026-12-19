@@ -11,6 +11,7 @@ using Content.Client.Lathe.UI;
 using Content.IntegrationTests.Fixtures;
 using Content.IntegrationTests.Fixtures.Attributes;
 using Content.Shared._KS14.CCVar;
+using Content.Shared._KS14.SalvageTablet;
 using Content.Shared._KS14.Tgui;
 using Content.Shared.Lathe;
 using Content.Shared.Materials;
@@ -26,7 +27,7 @@ using Robust.UnitTesting.Pool;
 namespace Content.IntegrationTests.Tests._KS14.UserInterface;
 
 /// <summary>
-///     The lathe's BUI opens the tgui window under the tgui theme and the stock menu otherwise, and the tgui window's
+///     The lathe's BUI opens the tgui window under both themes, and the tgui window's
 ///         designs, queue and material bar send what the stock menu does.
 /// </summary>
 [TestOf(typeof(KsTguiLatheWindow))]
@@ -41,7 +42,7 @@ public sealed class KsTguiLatheWindowTest : GameTest
     private static readonly ProtoId<MaterialPrototype> SteelMaterial = "Steel";
     private static readonly ProtoId<MaterialPrototype> GlassMaterial = "Glass";
 
-    private async Task<EntityUid> OpenLathe(EntProtoId? prototype = null)
+    private async Task<EntityUid> OpenLathe(EntProtoId? prototype = null, bool fill = true)
     {
         var testMap = await Pair.CreateTestMap();
         EntityUid lathe = default;
@@ -53,8 +54,12 @@ public sealed class KsTguiLatheWindowTest : GameTest
             Server.PlayerMan.SetAttachedEntity(ServerSession!, user);
 
             var materials = SEntMan.System<SharedMaterialStorageSystem>();
-            Assert.That(materials.TryChangeMaterialAmount(lathe, SteelMaterial, 100000), Is.True, "The lathe should take steel.");
-            Assert.That(materials.TryChangeMaterialAmount(lathe, GlassMaterial, 100000), Is.True, "The lathe should take glass.");
+            // An ore processor takes only ore.
+            if (fill)
+            {
+                Assert.That(materials.TryChangeMaterialAmount(lathe, SteelMaterial, 100000), Is.True, "The lathe should take steel.");
+                Assert.That(materials.TryChangeMaterialAmount(lathe, GlassMaterial, 100000), Is.True, "The lathe should take glass.");
+            }
 
             SEntMan.System<SharedUserInterfaceSystem>().OpenUi(lathe, LatheUiKey.Key, user);
         });
@@ -74,8 +79,8 @@ public sealed class KsTguiLatheWindowTest : GameTest
         await Client.WaitAssertion(() =>
         {
             var windows = Client.ResolveDependency<IUserInterfaceManager>().WindowRoot.Children.ToList();
-            Assert.That(windows.OfType<KsTguiLatheWindow>().Any(), Is.EqualTo(tgui));
-            Assert.That(windows.OfType<LatheMenu>().Any(), Is.EqualTo(!tgui));
+            Assert.That(windows.OfType<KsTguiLatheWindow>().Any(), Is.True);
+            Assert.That(windows.OfType<LatheMenu>().Any(), Is.False);
         });
     }
 
@@ -566,8 +571,6 @@ public sealed class KsTguiLatheWindowTest : GameTest
             Assert.That(window.IsAutolatheLayout, Is.EqualTo(autolathe));
             Assert.That(Descendants<KsTguiLatheMaterialSummary>(window).Any(), Is.EqualTo(autolathe), "Total Materials is the Autolathe's.");
             Assert.That(Descendants<KsTguiMaterialList>(window).Any(), Is.EqualTo(!autolathe), "The material bar is the Fabricator's.");
-            if (autolathe)
-                Assert.That(window.SetSize.X, Is.EqualTo(670f), "tg's Autolathe window is 670 wide.");
         });
     }
 
@@ -807,21 +810,36 @@ public sealed class KsTguiLatheWindowTest : GameTest
     }
 
     /// <summary>
-    ///     The Autolathe layout keeps the queue out of the way while it is empty.
+    ///     Both layouts give the queue a column of its own right of the designs, there whether or not anything is in it, so it
+    ///         never takes the designs' height.
     /// </summary>
-    [Test]
-    public async Task AutolatheQueueShowsOnlyWhileThereIsSomethingInIt()
+    [TestCase("Autolathe")]
+    [TestCase("Protolathe")]
+    public async Task TheQueueIsAColumnRightOfTheDesigns(string prototype)
     {
         await UseTgui();
-        await OpenLathe();
+        await OpenLathe(prototype);
 
-        await Client.WaitAssertion(() => Assert.That(Window().QueueShown, Is.False));
+        await Client.WaitAssertion(() =>
+        {
+            var window = Window();
+            window.SetQueueInfo(null);
+            window.PopulateQueueList(new List<LatheRecipeBatch>());
+            Assert.That(window.QueueShown, Is.True, "The queue shows while it is empty.");
 
-        await Client.WaitPost(() => Window().SetQueueInfo(Window().Recipes.First()));
-        await Client.WaitAssertion(() => Assert.That(Window().QueueShown, Is.True, "Something is printing."));
+            window.InvalidateMeasure();
+            var size = window.SetSize;
+            window.Measure(size);
+            window.Arrange(UIBox2.FromDimensions(Vector2.Zero, size));
 
-        await Client.WaitPost(() => Window().SetQueueInfo(null));
-        await Client.WaitAssertion(() => Assert.That(Window().QueueShown, Is.False));
+            var queueTitle = Robust.Shared.Localization.Loc.GetString("lathe-menu-queue-title");
+            var queue = Descendants<KsTguiSection>(window).Single(section => section.Title == queueTitle);
+            var designs = Descendants<KsTguiSection>(window).Single(section => section.Title == window.DesignsTitle);
+
+            Assert.That(BoxOf(queue).Left, Is.GreaterThanOrEqualTo(BoxOf(designs).Right), $"Queue {BoxOf(queue)}, designs {BoxOf(designs)}.");
+            Assert.That(BoxOf(queue).Top, Is.EqualTo(BoxOf(designs).Top).Within(0.5f), "The queue starts level with the designs.");
+            Assert.That(BoxOf(queue).Height, Is.EqualTo(BoxOf(designs).Height).Within(0.5f), "The queue runs the designs' height.");
+        });
     }
 
     private static UIBox2 BoxOf(Control control)
@@ -993,5 +1011,51 @@ public sealed class KsTguiLatheWindowTest : GameTest
                 }
             });
         });
+    }
+
+    /// <summary>
+    ///     A smelter makes what it makes at once, so in place of the queue its window shows the mining points it holds, and
+    ///         keeps them up to date.
+    /// </summary>
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ASmelterShowsItsPointsWhereTheQueueIs(bool tgui)
+    {
+        await OverrideCVar(Side.Client, KsCCVars.TguiStyle, tgui);
+        await Pair.RunTicksSync(2);
+
+        var processor = await OpenLathe("OreProcessor", fill: false);
+
+        async Task SetPoints(float points)
+        {
+            await Server.WaitPost(() =>
+            {
+                var smelterComponent = SEntMan.GetComponent<KsMiningPointsSmelterComponent>(processor);
+                smelterComponent.Unclaimed = points;
+                SEntMan.Dirty(processor, smelterComponent);
+            });
+            await Pair.RunTicksSync(10);
+        }
+
+        bool Shows(string text)
+        {
+            var windows = Client.ResolveDependency<IUserInterfaceManager>().WindowRoot.Children;
+            // Both themes open the tgui window.
+            var window = windows.OfType<KsTguiLatheWindow>().Single();
+            return Descendants<KsTguiLabeledListItem>(window).Any(item => item.Visible && item.Text == text);
+        }
+
+        string Expected(int points) => Robust.Shared.Localization.Loc.GetString("ks-salvage-tablet-number", ("number", points));
+
+        await SetPoints(42f);
+        await Client.WaitAssertion(() =>
+        {
+            Assert.That(Shows(Expected(42)), Is.True, "The window must show the points the smelter holds.");
+            Assert.That(Client.ResolveDependency<IUserInterfaceManager>().WindowRoot.Children.OfType<KsTguiLatheWindow>().Single().QueueShown, Is.True,
+                "A smelter's section must show even with nothing queued.");
+        });
+
+        await SetPoints(0f);
+        await Client.WaitAssertion(() => Assert.That(Shows(Expected(0)), Is.True, "The window must follow the points as they are claimed."));
     }
 }
