@@ -1,0 +1,26 @@
+name: Flood diagnostics
+on:
+  pull_request:
+    branches: [port-flood-404]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: git submodule update --init RobustToolbox
+      - uses: space-wizards/submodule-dependency@v0.1.5
+      - run: git -C RobustToolbox submodule update --init --recursive
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet build Content.IntegrationTests/Content.IntegrationTests.csproj -c DebugOpt -p:RunAnalyzers=false -p:DebugType=None -p:DebugSymbols=false -clp:ErrorsOnly
+      - name: Run Flood and prototype checks
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet test --no-build -c DebugOpt Content.IntegrationTests/Content.IntegrationTests.csproj --logger 'console;verbosity=normal' -- RunConfiguration.TreatNoTestsAsError=true NUnit.ConsoleOut=0 NUnit.TestOutputXml= NUnit.InternalTraceLevel=Off NUnit.MapWarningTo=Failed NUnit.NumberOfTestWorkers=1 NUnit.AssemblySelectLimit=100000 "NUnit.Where=test =~ 'IntegrationTests.Tests._KS14.Flood.' or test =~ 'Tests.Damageable.DamageAllPrototypesTest' or test =~ 'IntegrationTests.Tests.Construction' or test =~ 'IntegrationTests.Tests.EntityTest.' or test =~ 'IntegrationTests.Tests.GameRules.'" 2>&1 | awk '/^  Failed / { i=28 } i-- > 0 || /Passed .*Flood|^  Passed (CombatIgnores|CarrierCannot|DeadHuman|LivingHost|FallenCombat|PlacementRequires|RepeatedFloor|HivePanel|ViewNeeds|Unbuckling|SporesWarn|SwarmPreserves|Crowding|OnlyFlood|ScoutReserves|OverseerDeath)|Test Run|Total tests|Failed:|Passed:|^Error|\[ERRO\]/ {print substr($0,1,650)}'
