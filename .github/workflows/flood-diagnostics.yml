@@ -1,7 +1,7 @@
 name: Flood diagnostics
 on:
-  push:
-    branches: [flood-404-checks]
+  pull_request:
+    branches: [port-flood-404]
 permissions:
   contents: read
 jobs:
