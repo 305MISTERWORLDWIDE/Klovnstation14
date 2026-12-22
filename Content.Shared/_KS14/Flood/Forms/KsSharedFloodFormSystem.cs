@@ -1,0 +1,109 @@
+using Content.Shared._KS14.Flood.Biomass;
+using Content.Shared._KS14.Flood.Hive;
+using Content.Shared._KS14.Flood.Overseer;
+using Content.Shared._KS14.PopupLocalization;
+using Content.Shared.Mobs.Systems;
+using Content.Shared.Popups;
+using Robust.Shared.Containers;
+
+namespace Content.Shared._KS14.Flood.Forms;
+
+/// <summary>
+/// Owns <see cref="KsFloodFormComponent"/>, and decides whether and where a form can use its abilities.
+/// </summary>
+public abstract partial class KsSharedFloodFormSystem : EntitySystem
+{
+    [Dependency] protected KsSharedFloodCarpetSystem CarpetSystem = default!;
+    [Dependency] protected MobStateSystem MobStateSystem = default!;
+    [Dependency] protected SharedContainerSystem ContainerSystem = default!;
+    [Dependency] private SharedPopupSystem _popupSystem = default!;
+    [Dependency] private SharedUserInterfaceSystem _userInterfaceSystem = default!;
+    [Dependency] private EntityQuery<KsFloodOverseerComponent> _overseerQuery = default!;
+
+    [SubscribeLocalEvent]
+    private void OnHiveAction(Entity<KsFloodFormComponent> entity, ref KsFloodHiveActionEvent args)
+    {
+        if (args.Handled || args.Performer != entity.Owner || !TryUseAbility(entity.AsNullable(), out _))
+            return;
+
+        args.Handled = _userInterfaceSystem.TryToggleUi(entity.Owner, KsFloodUiKey.Hive, entity.Owner);
+    }
+
+    /// <summary>
+    /// Whether a form is alive and free enough to use any ability.
+    /// </summary>
+    public bool IsActive(EntityUid uid)
+        => MobStateSystem.IsAlive(uid) && !EntityManager.IsQueuedForDeletion(uid) &&
+           !ContainerSystem.IsEntityOrParentInContainer(uid);
+
+    /// <summary>
+    /// Finds where a form's abilities take effect, or tells its player why it cannot use any.
+    /// </summary>
+    public bool TryUseAbility(Entity<KsFloodFormComponent?> entity, out EntityUid originUid)
+    {
+        originUid = entity.Owner;
+        if (!MobStateSystem.IsAlive(entity.Owner) || EntityManager.IsQueuedForDeletion(entity.Owner))
+            return false;
+
+        if (ContainerSystem.IsEntityOrParentInContainer(entity.Owner))
+        {
+            Refuse(entity.Owner, KsPopupMessage.Create("ks-flood-refused-confined"));
+            return false;
+        }
+
+        if (TryGetAbilityOrigin(entity, out originUid))
+            return true;
+
+        Refuse(entity.Owner, KsPopupMessage.Create("ks-flood-refused-view"));
+        return false;
+    }
+
+    /// <summary>
+    /// Tells a form's player why nothing happened. Shared checks predict this; the hive's own only run on the server.
+    /// </summary>
+    public void Refuse(EntityUid uid, KsPopupMessage reason)
+    {
+        // An overseer looking through its view does not see its body.
+        var sourceUid = _overseerQuery.TryComp(uid, out var overseerComponent) &&
+                        overseerComponent.View is { } viewUid && !TerminatingOrDeleted(viewUid)
+            ? viewUid
+            : uid;
+        _popupSystem.PopupEntity(reason, sourceUid, uid);
+    }
+
+    /// <summary>
+    /// Finds where a form's abilities take effect: at the body, or at the view of an overseer who is using one.
+    /// </summary>
+    /// <returns>False if the overseer or the view has lost its carpet, and the abilities with it.</returns>
+    private bool TryGetAbilityOrigin(Entity<KsFloodFormComponent?> entity, out EntityUid originUid)
+    {
+        originUid = entity.Owner;
+        if (!Resolve(entity.Owner, ref entity.Comp, logMissing: false))
+            return false;
+
+        if (!_overseerQuery.TryComp(entity.Owner, out var overseerComponent) || overseerComponent.View is not { } viewUid)
+            return true;
+
+        originUid = viewUid;
+        return !TerminatingOrDeleted(viewUid) && CarpetSystem.IsOnCarpet(entity.Owner) &&
+               CarpetSystem.IsOnCarpet(viewUid);
+    }
+
+    /// <summary>
+    /// Cuts a form off from the chorus, or restores it.
+    /// </summary>
+    public void SetSilenced(Entity<KsFloodFormComponent> entity, bool silenced)
+    {
+        entity.Comp.Silenced = silenced;
+        Dirty(entity);
+    }
+
+    /// <summary>
+    /// Sets whether a body has used up its one reanimation.
+    /// </summary>
+    public void SetReanimated(Entity<KsFloodFormComponent> entity, bool reanimated)
+        => entity.Comp.Reanimated = reanimated;
+
+    public void SetHostBonus(Entity<KsFloodFormComponent> entity, bool hostBonus)
+        => entity.Comp.HostBonus = hostBonus;
+}

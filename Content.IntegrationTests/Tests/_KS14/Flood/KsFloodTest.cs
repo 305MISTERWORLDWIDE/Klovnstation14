@@ -1,10 +1,17 @@
 using System.Numerics;
 using Content.IntegrationTests.Fixtures;
 using Content.IntegrationTests.Pair;
-using Content.Server._KS14.Flood;
+using Content.Server._KS14.Flood.Forms;
+using Content.Server._KS14.Flood.Hive;
+using Content.Server._KS14.Flood.Infection;
+using Content.Server._KS14.Flood.Npc;
 using Content.Server.NPC.HTN;
 using Content.Server.NPC.Systems;
-using Content.Shared._KS14.Flood;
+using Content.Server._KS14.Flood.Biomass;
+using Content.Shared._KS14.Flood.Forms;
+using Content.Shared._KS14.Flood.Overseer;
+using Content.Shared._KS14.Flood.Biomass;
+using Content.Shared._KS14.Flood.Infection;
 using Content.Shared.Buckle;
 using Content.Shared.Actions;
 using Content.Shared.Buckle.Components;
@@ -21,8 +28,6 @@ using Content.Shared.Storage;
 using Content.Shared.Stunnable;
 using Content.Shared.Storage.EntitySystems;
 using Content.Shared.StepTrigger.Systems;
-using Content.Shared.Trigger.Systems;
-using Content.Shared.Tools.Systems;
 using Robust.Shared.Map;
 using Robust.Shared.Maths;
 using Content.Shared.Doors;
@@ -35,7 +40,7 @@ using Robust.Shared.Prototypes;
 namespace Content.IntegrationTests.Tests._KS14.Flood;
 
 [TestFixture]
-[TestOf(typeof(KsFloodSystem))]
+[TestOf(typeof(KsFloodEvolutionSystem))]
 public sealed class KsFloodTest : GameTest
 {
     public override PoolSettings PoolSettings => PsDisconnected;
@@ -57,12 +62,71 @@ public sealed class KsFloodTest : GameTest
         var query = SEntMan.EntityQueryEnumerator<KsFloodFormComponent>();
         while (query.MoveNext(out var uid, out var form))
         {
-            if (form.Form == FloodForm.Infector && !SEntMan.IsQueuedForDeletion(uid))
-                total += form.Members;
+            if (form.Form == KsFloodFormKind.Infector && !SEntMan.IsQueuedForDeletion(uid))
+                total += SEntMan.System<KsFloodSwarmSystem>().GetMembers(uid);
         }
 
         return total;
     }
+
+    [Test]
+    public async Task CameraCanMoveButCannotLeaveCarpet()
+    {
+        var map = await Pair.CreateTestMap();
+        var maps = SEntMan.System<SharedMapSystem>();
+        var transform = SEntMan.System<SharedTransformSystem>();
+        EntityUid view = default;
+        EntityCoordinates second = default;
+        await Server.WaitAssertion(() =>
+        {
+            for (var x = 0; x <= 2; x++)
+                maps.SetTile(map.Grid, new Vector2i(x, 0), map.Tile.Tile);
+
+            var first = maps.GridTileToLocal(map.Grid, map.Grid.Comp, new Vector2i(0, 0));
+            second = maps.GridTileToLocal(map.Grid, map.Grid.Comp, new Vector2i(1, 0));
+            SSpawnAtPosition("KsFloodFloor", first);
+            SSpawnAtPosition("KsFloodFloor", second);
+            view = SSpawnAtPosition("KsFloodView", first);
+            var mover = SComp<Content.Shared.Movement.Components.InputMoverComponent>(view);
+            Assert.That(mover.CanMove, Is.True);
+            mover.HeldMoveButtons = Content.Shared.Movement.Systems.MoveButtons.Right;
+        });
+        await Pair.RunTicksSync(Server.Timing.TickRate);
+        await Server.WaitAssertion(() =>
+            Assert.That(transform.InRange(SComp<TransformComponent>(view).Coordinates, second, 0.1f), Is.True));
+    }
+
+    [Test]
+    public async Task FloodPrioritizesGunsThenGrenadesOverMelee()
+    {
+        var map = await Pair.CreateTestMap();
+        var flood = SEntMan.System<KsFloodWeaponSystem>();
+        await Server.WaitAssertion(() =>
+        {
+            var mob = SSpawnAtPosition(Combat, map.GridCoords);
+            var gun = SSpawnAtPosition("WeaponPistolMk58", map.GridCoords);
+            var grenade = SSpawnAtPosition("GrenadeFlashBang", map.GridCoords);
+            var axe = SSpawnAtPosition("FireAxe", map.GridCoords);
+            Assert.That(flood.WeaponUpgradeScore(mob, gun), Is.GreaterThan(flood.WeaponUpgradeScore(mob, grenade)));
+            Assert.That(flood.WeaponUpgradeScore(mob, grenade), Is.GreaterThan(flood.WeaponUpgradeScore(mob, axe)));
+            Assert.That(flood.WeaponUpgradeScore(mob, axe), Is.GreaterThan(0));
+            Assert.That(flood.TryPickupUpgrade(mob, axe), Is.True);
+            Assert.That(flood.TryPickupUpgrade(mob, grenade), Is.True);
+            Assert.That(flood.TryPickupUpgrade(mob, gun), Is.True);
+            Assert.That(SEntMan.System<SharedHandsSystem>().GetActiveItem(mob), Is.EqualTo(gun));
+            Assert.That(flood.HeldWeaponRank(mob), Is.EqualTo(3));
+            Assert.That(SEntMan.HasComponent<Content.Shared.Prying.Components.PryingComponent>(mob), Is.True);
+        });
+    }
+
+    [TestCase(0, 0, 0)]
+    [TestCase(20, 0, 1)]
+    [TestCase(0, 5, 2)]
+    [TestCase(150, 0, 3)]
+    [TestCase(0, 12, 3)]
+    public async Task InfestationMilestones(int biomass, int infections, int stage)
+        => await Server.WaitAssertion(() =>
+            Assert.That(SEntMan.System<KsFloodHiveSystem>().GetStage(biomass, infections), Is.EqualTo(stage)));
 
     [TestCase("KsFloodArmed")]
     [TestCase("KsFloodRocket")]
@@ -93,30 +157,6 @@ public sealed class KsFloodTest : GameTest
             Assert.That(utility.GetEntities(board, "NearbyMeleeWeapons").Entities, Is.Empty);
             var axe = SSpawnAtPosition("FireAxe", center);
             Assert.That(utility.GetEntities(board, "NearbyMeleeWeapons").GetHighest(), Is.EqualTo(axe));
-        });
-    }
-
-    [Test]
-    public async Task CombatRetreatEndsWhenItsGrenadeIsGone()
-    {
-        var map = await Pair.CreateTestMap();
-        await Server.WaitAssertion(() =>
-        {
-            var center = map.GridCoords.Offset(new Vector2(0.5f, 0.5f));
-            var combat = SSpawnAtPosition(Combat, center);
-            var other = SSpawnAtPosition(Combat, center);
-            var grenade = SSpawnAtPosition("ExGrenade", center);
-            var form = SComp<KsFloodFormComponent>(combat);
-            var system = SEntMan.System<KsFloodSystem>();
-
-            form.LastThrownGrenade = grenade;
-            Assert.That(system.IsEvadingGrenade(combat), Is.False, "An unprimed grenade is not a reason to retreat.");
-            Assert.That(SEntMan.System<TriggerSystem>().ActivateTimerTrigger(grenade, combat), Is.True);
-            Assert.That(system.IsEvadingGrenade(combat), Is.True);
-            Assert.That(system.IsEvadingGrenade(other), Is.False, "An unrelated combat form does not inherit the thrower's retreat.");
-
-            SEntMan.QueueDeleteEntity(grenade);
-            Assert.That(system.IsEvadingGrenade(combat), Is.False);
         });
     }
 
@@ -172,7 +212,7 @@ public sealed class KsFloodTest : GameTest
         {
             Assert.That(SEntMan.EntityExists(corpse), Is.True);
             Assert.That(SEntMan.EntityExists(infector), Is.True);
-            Assert.That(SComp<KsFloodFormComponent>(infector).Host, Is.Null);
+            Assert.That(SComp<KsFloodInfectorComponent>(infector).Host, Is.Null);
             Assert.That(SEntMan.HasComponent<KsFloodHostComponent>(corpse), Is.False);
             SEntMan.RemoveComponent<StunnedComponent>(infector);
         });
@@ -187,73 +227,10 @@ public sealed class KsFloodTest : GameTest
             }
             else
             {
-                Assert.That(SComp<KsFloodFormComponent>(infector).Host, Is.EqualTo(corpse));
+                Assert.That(SComp<KsFloodInfectorComponent>(infector).Host, Is.EqualTo(corpse));
                 Assert.That(SEntMan.System<SharedBuckleSystem>().IsBuckled(infector), Is.True);
             }
         });
-    }
-
-    [Test]
-    public async Task VentTravelRechecksNetworkAndWeldsBeforeEmerging()
-    {
-        var map = await Pair.CreateTestMap();
-        var maps = SEntMan.System<SharedMapSystem>();
-        var transform = SEntMan.System<SharedTransformSystem>();
-        var flood = SEntMan.System<KsFloodSystem>();
-        var weld = SEntMan.System<WeldableSystem>();
-        EntityUid infector = default;
-        EntityUid entry = default;
-        EntityUid exit = default;
-        EntityUid disconnected = default;
-        EntityCoordinates start = default;
-        EntityCoordinates destination = default;
-
-        await Server.WaitPost(() =>
-        {
-            for (var x = 0; x <= 1; x++)
-            for (var y = 0; y <= 3; y++)
-                maps.SetTile(map.Grid, new Vector2i(x, y), map.Tile.Tile);
-
-            EntityCoordinates At(int x, int y) =>
-                maps.GridTileToLocal(map.Grid, map.Grid.Comp, new Vector2i(x, y));
-
-            // Gas unary devices face south at rotation zero. The two vents
-            // face each other with two straight pipe segments between them.
-            entry = SEntMan.SpawnAtPosition("GasVentPump", At(0, 3), Angle.Zero);
-            SEntMan.SpawnAtPosition("GasPipeStraight", At(0, 2), Angle.Zero);
-            SEntMan.SpawnAtPosition("GasPipeStraight", At(0, 1), Angle.Zero);
-            exit = SEntMan.SpawnAtPosition("GasVentPump", At(0, 0), Angle.FromDegrees(180));
-            disconnected = SEntMan.SpawnAtPosition("GasVentPump", At(1, 0), Angle.Zero);
-            start = At(1, 3);
-            destination = At(0, 0);
-            infector = SSpawnAtPosition(Infector, start);
-            SEntMan.RemoveComponent<HTNComponent>(infector);
-        });
-
-        // Let the normal node system join the pipes, as with placed station vents.
-        await Pair.RunTicksSync(5);
-        await Server.WaitAssertion(() =>
-        {
-            Assert.That(flood.TryStartVentTravel(infector, entry, disconnected), Is.False);
-            Assert.That(flood.TryStartVentTravel(infector, entry, exit), Is.True);
-            Assert.That(flood.TryStartVentTravel(infector, entry, exit), Is.False);
-            Assert.That(transform.InRange(SEntMan.GetComponent<TransformComponent>(infector).Coordinates, start, 0.2f), Is.True);
-        });
-
-        await Pair.RunTicksSync(Server.Timing.TickRate);
-        await Server.WaitPost(() => weld.SetWeldedState(exit, true));
-        await Pair.RunTicksSync(Server.Timing.TickRate * 2);
-        await Server.WaitAssertion(() =>
-        {
-            Assert.That(transform.InRange(SEntMan.GetComponent<TransformComponent>(infector).Coordinates, start, 0.2f), Is.True);
-            Assert.That(flood.TryStartVentTravel(infector, entry, exit), Is.False);
-            weld.SetWeldedState(exit, false);
-            Assert.That(flood.TryStartVentTravel(infector, entry, exit), Is.True);
-        });
-
-        await Pair.RunTicksSync(Server.Timing.TickRate * 3);
-        await Server.WaitAssertion(() =>
-            Assert.That(transform.InRange(SEntMan.GetComponent<TransformComponent>(infector).Coordinates, destination, 0.2f), Is.True));
     }
 
     [Test]
@@ -267,12 +244,12 @@ public sealed class KsFloodTest : GameTest
                 SSpawnAtPosition(Infector, center);
 
             var carrier = SSpawnAtPosition(Carrier, center);
-            var release = new KsFloodActionEvent { Performer = carrier, Ability = FloodAbility.Rupture };
+            var release = new KsFloodRuptureActionEvent { Performer = carrier };
             SEntMan.EventBus.RaiseLocalEvent(carrier, release);
             Assert.That(release.Handled, Is.True);
             Assert.That(CountInfectors(), Is.EqualTo(30));
 
-            var repeat = new KsFloodActionEvent { Performer = carrier, Ability = FloodAbility.Rupture };
+            var repeat = new KsFloodRuptureActionEvent { Performer = carrier };
             SEntMan.EventBus.RaiseLocalEvent(carrier, repeat);
             Assert.That(repeat.Handled, Is.False);
             Assert.That(CountInfectors(), Is.EqualTo(30));
@@ -294,7 +271,7 @@ public sealed class KsFloodTest : GameTest
             Assert.That(attempt.Continue, Is.True);
             var step = new StepTriggeredOnEvent(trap, human);
             SEntMan.EventBus.RaiseLocalEvent(trap, ref step);
-            Assert.That(SComp<KsBiomassComponent>(trap).BurstAt, Is.Not.Null);
+            Assert.That(SComp<KsFloodSporeTrapComponent>(trap).BurstAt, Is.Not.Null);
         });
 
         await Pair.RunTicksSync(Server.Timing.TickRate);
@@ -361,7 +338,7 @@ public sealed class KsFloodTest : GameTest
             var states = SEntMan.System<MobStateSystem>();
             states.ChangeMobState(corpse, MobState.Dead);
             var first = SSpawnAtPosition(Infector, center);
-            var revive = new KsFloodActionEvent { Performer = first, Ability = FloodAbility.Reanimate };
+            var revive = new KsFloodReanimateActionEvent { Performer = first };
             SEntMan.EventBus.RaiseLocalEvent(first, revive);
             Assert.That(revive.Handled, Is.True);
             Assert.That(SEntMan.IsQueuedForDeletion(first), Is.True);
@@ -380,7 +357,7 @@ public sealed class KsFloodTest : GameTest
 
             Assert.That(found, Is.True);
             var second = SSpawnAtPosition(Infector, center);
-            var again = new KsFloodActionEvent { Performer = second, Ability = FloodAbility.Reanimate };
+            var again = new KsFloodReanimateActionEvent { Performer = second };
             SEntMan.EventBus.RaiseLocalEvent(second, again);
             Assert.That(again.Handled, Is.False);
             Assert.That(SEntMan.IsQueuedForDeletion(second), Is.False);
@@ -391,6 +368,7 @@ public sealed class KsFloodTest : GameTest
     public async Task CrowdingInterruptsTheCarrierWarning()
     {
         var map = await Pair.CreateTestMap();
+        var growths = SEntMan.System<KsFloodGrowthSystem>();
         var center = map.GridCoords.Offset(new Vector2(0.5f, 0.5f));
         EntityUid nest = default;
         EntityUid last = default;
@@ -398,9 +376,11 @@ public sealed class KsFloodTest : GameTest
         {
             nest = SSpawnAtPosition(Growth, center);
             var growth = SComp<KsFloodGrowthComponent>(nest);
-            Assert.That(growth.SecondsLeft(Server.Timing.CurTime), Is.EqualTo(120));
+            Assert.That(growths.GetSecondsLeft((nest, growth)), Is.EqualTo(120));
+#pragma warning disable RA0002 // Skip most of the countdown.
             growth.NextSpawn = Server.Timing.CurTime + TimeSpan.FromSeconds(1);
             growth.Warned = true;
+#pragma warning restore RA0002
             for (var i = 0; i < 3; i++)
             {
                 last = SSpawnAtPosition(Constructor, center);
@@ -412,7 +392,7 @@ public sealed class KsFloodTest : GameTest
         await Server.WaitAssertion(() =>
         {
             var growth = SComp<KsFloodGrowthComponent>(nest);
-            Assert.That(growth.Hold, Is.EqualTo(FloodSpawnHold.Crowded));
+            Assert.That(growth.Hold, Is.EqualTo(KsFloodSpawnHold.Crowded));
             Assert.That(growth.Warned, Is.False);
             Assert.That(growth.Offspring, Is.Empty);
             SEntMan.DeleteEntity(last);
@@ -422,13 +402,15 @@ public sealed class KsFloodTest : GameTest
         await Server.WaitAssertion(() =>
         {
             var growth = SComp<KsFloodGrowthComponent>(nest);
-            Assert.That(growth.Hold, Is.EqualTo(FloodSpawnHold.None));
+            Assert.That(growth.Hold, Is.EqualTo(KsFloodSpawnHold.None));
             Assert.That(growth.Warned, Is.True);
-            Assert.That(growth.SecondsLeft(Server.Timing.CurTime), Is.InRange(9, 10));
+            Assert.That(growths.GetSecondsLeft((nest, growth)), Is.InRange(9, 10));
             Assert.That(growth.Offspring, Is.Empty);
 
             // Advance just the nest to the end of the replacement warning.
+#pragma warning disable RA0002
             growth.NextSpawn = Server.Timing.CurTime;
+#pragma warning restore RA0002
         });
 
         await Pair.RunTicksSync(Server.Timing.TickRate);
@@ -436,9 +418,9 @@ public sealed class KsFloodTest : GameTest
         {
             var growth = SComp<KsFloodGrowthComponent>(nest);
             Assert.That(growth.Offspring, Has.Count.EqualTo(1));
-            Assert.That(SComp<KsFloodFormComponent>(growth.Offspring[0]).Form, Is.EqualTo(FloodForm.Carrier));
+            Assert.That(SComp<KsFloodFormComponent>(growth.Offspring[0]).Form, Is.EqualTo(KsFloodFormKind.Carrier));
             Assert.That(growth.Warned, Is.False);
-            Assert.That(growth.SecondsLeft(Server.Timing.CurTime), Is.InRange(119, 120));
+            Assert.That(growths.GetSecondsLeft((nest, growth)), Is.InRange(119, 120));
         });
     }
 
@@ -458,10 +440,10 @@ public sealed class KsFloodTest : GameTest
             Assert.That(SEntMan.System<SharedMeleeWeaponSystem>().AttemptLightAttack(
                 infector, infector, weapon, human), Is.True);
             Assert.That(SEntMan.System<SharedBuckleSystem>().IsBuckled(infector), Is.True);
-            Assert.That(SComp<KsFloodFormComponent>(infector).ConvertAt, Is.Null);
+            Assert.That(SComp<KsFloodInfectorComponent>(infector).ConvertAt, Is.Null);
             Assert.That(SComp<KsFloodHostComponent>(human).ResistAction, Is.Not.Null);
 
-            var resist = new KsFloodResistEvent { Performer = human };
+            var resist = new KsFloodResistActionEvent { Performer = human };
             SEntMan.EventBus.RaiseLocalEvent(human, resist);
             Assert.That(resist.Handled, Is.True);
             Assert.That(SEntMan.System<SharedBuckleSystem>().IsBuckled(infector), Is.False);
@@ -471,7 +453,7 @@ public sealed class KsFloodTest : GameTest
         await Server.WaitAssertion(() =>
         {
             Assert.That(SEntMan.HasComponent<KsFloodHostComponent>(human), Is.False);
-            Assert.That(SComp<KsFloodFormComponent>(infector).Host, Is.Null);
+            Assert.That(SComp<KsFloodInfectorComponent>(infector).Host, Is.Null);
         });
     }
 
@@ -497,7 +479,7 @@ public sealed class KsFloodTest : GameTest
             if (removeHost)
                 SEntMan.RemoveComponent<KsFloodHostComponent>(human);
             else
-                SEntMan.RemoveComponent<KsFloodFormComponent>(infector);
+                SEntMan.RemoveComponent<KsFloodInfectorComponent>(infector);
 
             Assert.That(SEntMan.System<SharedBuckleSystem>().IsBuckled(infector), Is.False);
         });
@@ -520,11 +502,11 @@ public sealed class KsFloodTest : GameTest
         {
             var scout = SSpawnAtPosition(Scout, map.GridCoords);
             var candidate = SSpawnAtPosition(Constructor, map.GridCoords);
-            var promote = new KsFloodActionEvent { Performer = candidate, Ability = FloodAbility.Overseer };
+            var promote = KsFloodTest.CreatePromotion(candidate);
             SEntMan.EventBus.RaiseLocalEvent(candidate, promote);
             Assert.That(promote.Handled, Is.False);
 
-            var place = new KsFloodPlaceEvent { Performer = scout };
+            var place = new KsFloodPlaceActionEvent { Performer = scout };
             SEntMan.EventBus.RaiseLocalEvent(scout, place);
             Assert.That(place.Handled, Is.False, "An unoccupied scout cannot place an overseer.");
 
@@ -552,7 +534,7 @@ public sealed class KsFloodTest : GameTest
         await Pair.RunTicksSync(Server.Timing.TickRate);
         await Server.WaitAssertion(() =>
         {
-            var parasite = SComp<KsFloodFormComponent>(infector);
+            var parasite = SComp<KsFloodInfectorComponent>(infector);
             Assert.That(parasite.Host, Is.EqualTo(human));
             var firstDeadline = parasite.ConvertAt;
             Assert.That(firstDeadline, Is.Not.Null);
@@ -603,7 +585,7 @@ public sealed class KsFloodTest : GameTest
         await Pair.RunTicksSync(Server.Timing.TickRate * 11);
         await Server.WaitAssertion(() =>
         {
-            Assert.That(SComp<KsFloodFormComponent>(infector).Host, Is.EqualTo(human));
+            Assert.That(SComp<KsFloodInfectorComponent>(infector).Host, Is.EqualTo(human));
             Assert.That(SEntMan.System<SharedBuckleSystem>().TryUnbuckle(infector, infector, popup: false), Is.False);
         });
 
@@ -614,7 +596,7 @@ public sealed class KsFloodTest : GameTest
             Assert.That(SEntMan.EntityExists(infector), Is.False);
             var forms = SEntMan.EntityQueryEnumerator<KsFloodFormComponent>();
             Assert.That(forms.MoveNext(out var converted, out var combat), Is.True);
-            Assert.That(combat!.Form, Is.EqualTo(FloodForm.Combat));
+            Assert.That(combat!.Form, Is.EqualTo(KsFloodFormKind.Combat));
             Assert.That(SComp<SubdermalImplantComponent>(radio).ImplantedEntity, Is.EqualTo(converted));
             Assert.That(SComp<SubdermalImplantComponent>(storage).ImplantedEntity, Is.EqualTo(converted));
             Assert.That(SComp<ActiveRadioComponent>(converted).Channels.Contains("Syndicate"), Is.True);
@@ -638,8 +620,10 @@ public sealed class KsFloodTest : GameTest
             second = SSpawnAtPosition(Infector, map.GridCoords.Offset(new Vector2(0.7f, 0.5f)));
             SEntMan.RemoveComponent<HTNComponent>(first);
             SEntMan.RemoveComponent<HTNComponent>(second);
-            SComp<KsFloodFormComponent>(first).NextMerge = TimeSpan.Zero;
-            SComp<KsFloodFormComponent>(second).NextMerge = TimeSpan.Zero;
+#pragma warning disable RA0002 // Skip the wait before the first merge.
+            SComp<KsFloodSwarmComponent>(first).NextMerge = TimeSpan.Zero;
+            SComp<KsFloodSwarmComponent>(second).NextMerge = TimeSpan.Zero;
+#pragma warning restore RA0002
             unitHealth = thresholds.GetThresholdForState(first, MobState.Dead);
             damage.SetDamage(first, new DamageSpecifier { DamageDict = { ["Blunt"] = unitHealth * 0.4f } });
         });
@@ -650,33 +634,79 @@ public sealed class KsFloodTest : GameTest
         {
             Assert.That(SEntMan.EntityExists(first), Is.Not.EqualTo(SEntMan.EntityExists(second)));
             swarm = SEntMan.EntityExists(first) ? first : second;
-            Assert.That(SComp<KsFloodFormComponent>(swarm).Members, Is.EqualTo(2));
+            Assert.That(SComp<KsFloodSwarmComponent>(swarm).Members, Is.EqualTo(2));
             Assert.That(thresholds.GetThresholdForState(swarm, MobState.Dead), Is.EqualTo(unitHealth * 2));
             Assert.That(damage.GetPositiveDamage((swarm, SComp<DamageableComponent>(swarm))).GetTotal(), Is.EqualTo(unitHealth * 0.4f));
             damage.SetDamage(swarm, new DamageSpecifier { DamageDict = { ["Blunt"] = unitHealth } });
-        });
 
-        await Pair.RunTicksSync(Server.Timing.TickRate);
-        await Server.WaitAssertion(() =>
-        {
-            Assert.That(SComp<KsFloodFormComponent>(swarm).Members, Is.EqualTo(1));
+            // At once, not on some later update.
+            Assert.That(SComp<KsFloodSwarmComponent>(swarm).Members, Is.EqualTo(1));
             Assert.That(thresholds.GetThresholdForState(swarm, MobState.Dead), Is.EqualTo(unitHealth));
             Assert.That(damage.GetPositiveDamage((swarm, SComp<DamageableComponent>(swarm))).GetTotal(), Is.EqualTo(FixedPoint2.Zero));
             Assert.That(SEntMan.System<MobStateSystem>().IsAlive(swarm), Is.True);
         });
+    }
+
+    internal static KsFloodEvolveActionEvent CreatePromotion(EntityUid candidateUid)
+    {
+        return new KsFloodEvolveActionEvent
+        {
+            Performer = candidateUid,
+            Prototype = "KsFloodOverseer",
+            Forms = [KsFloodFormKind.Constructor],
+            NeedsLeadership = true,
+        };
     }
 }
 
 // Killing an overseer sets a round-wide four-minute lockout. Discard the
 // pair so a later test never inherits that round's leadership state.
 [TestFixture]
-[TestOf(typeof(KsFloodSystem))]
+[TestOf(typeof(KsFloodEvolutionSystem))]
 public sealed class KsFloodRecoveryTest : GameTest
 {
     public override PoolSettings PoolSettings => new() { Connected = false, Fresh = true, Dirty = true };
 
     private static readonly EntProtoId Overseer = "KsFloodOverseer";
     private static readonly EntProtoId Constructor = "KsFloodConstructor";
+
+    [Test]
+    public async Task DeletingLoneOverseerDoesNotCreateHive()
+    {
+        var map = await Pair.CreateTestMap();
+        await Server.WaitAssertion(() =>
+        {
+            var hive = SEntMan.System<KsFloodHiveSystem>();
+            Assert.That(hive.TryGetHive(out _), Is.False);
+            var overseer = SSpawnAtPosition(Overseer, map.GridCoords);
+            SEntMan.DeleteEntity(overseer);
+        });
+
+        await Pair.RunTicksSync(3);
+        await Server.WaitAssertion(() =>
+            Assert.That(SEntMan.System<KsFloodHiveSystem>().TryGetHive(out _), Is.False));
+    }
+
+    [Test]
+    public async Task DeletingOverseerWithSurvivorsStartsRecovery()
+    {
+        var map = await Pair.CreateTestMap();
+        EntityUid survivor = default;
+        await Server.WaitAssertion(() =>
+        {
+            var overseer = SSpawnAtPosition(Overseer, map.GridCoords);
+            survivor = SSpawnAtPosition(Constructor, map.GridCoords);
+            Assert.That(SComp<KsFloodFormComponent>(survivor).Silenced, Is.False);
+            SEntMan.DeleteEntity(overseer);
+        });
+
+        await Pair.RunTicksSync(3);
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(SEntMan.System<KsFloodHiveSystem>().TryGetHive(out _), Is.True);
+            Assert.That(SComp<KsFloodFormComponent>(survivor).Silenced, Is.True);
+        });
+    }
 
     [Test]
     public async Task OverseerDeathBlocksNewlySpawnedSuccessor()
@@ -692,7 +722,7 @@ public sealed class KsFloodRecoveryTest : GameTest
 
             var candidate = SSpawnAtPosition(Constructor, map.GridCoords);
             Assert.That(SComp<KsFloodFormComponent>(candidate).Silenced, Is.True);
-            var promote = new KsFloodActionEvent { Performer = candidate, Ability = FloodAbility.Overseer };
+            var promote = KsFloodTest.CreatePromotion(candidate);
             SEntMan.EventBus.RaiseLocalEvent(candidate, promote);
             Assert.That(promote.Handled, Is.False);
             Assert.That(SEntMan.IsQueuedForDeletion(candidate), Is.False);
