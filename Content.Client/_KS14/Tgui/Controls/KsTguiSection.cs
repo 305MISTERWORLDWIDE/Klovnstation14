@@ -24,7 +24,19 @@ public sealed class KsTguiSection : KsSectionPanel
     /// </summary>
     public const string StyleClassNestedTitle = "KsTguiSectionNestedTitle";
 
+    /// <summary>
+    ///     On the title row of every section, for a theme that draws it differently from a bare <see cref="KsSectionTitle"/>.
+    ///         The tgui sheet has no rule for it; Baron gives it a line (<c>KsBaronUiSheetlet.Tgui.cs</c>).
+    /// </summary>
+    public const string StyleClassTitleRow = "KsTguiSectionTitleRow";
+
     private static readonly Thickness BodyPadding = new(6f, 8f, 6f, 8f);
+
+    /// <summary>
+    ///     The body under Baron: its old flat <c>#1B1B1E</c>, translucent, so the window's grainy texture shows through while the
+    ///         sections still read as groups and their text stays legible. Tgui never reads it; it draws the sheet's box.
+    /// </summary>
+    public static readonly Color BaronBody = Color.FromHex("#1B1B1E").WithAlpha(0.35f);
 
     private readonly BoxContainer _root;
     private readonly KsSectionTitle _titlePanel;
@@ -47,7 +59,7 @@ public sealed class KsTguiSection : KsSectionPanel
 
     public KsTguiSection()
     {
-        BaronColor = Color.FromHex("#1B1B1E");
+        BaronColor = BaronBody;
 
         _titleLabel = new Label();
         _titleLabel.AddStyleClass(StyleClass.LabelHeading);
@@ -56,6 +68,7 @@ public sealed class KsTguiSection : KsSectionPanel
         _titleRow = new TitleRow(_titleLabel, _buttonsSlot);
 
         _titlePanel = new KsSectionTitle { Visible = false };
+        _titlePanel.AddStyleClass(StyleClassTitleRow);
         _titlePanel.AddChild(_titleRow);
 
         _content = new BoxContainer
@@ -83,6 +96,17 @@ public sealed class KsTguiSection : KsSectionPanel
 
         XamlChildren = _content.Children;
     }
+
+    /// <summary>
+    ///     The least room between the title and its <see cref="Buttons"/> that <see cref="TitleShortfall"/> counts on.
+    /// </summary>
+    public const float TitleGap = 12f;
+
+    /// <summary>
+    ///     How much wider the title row must be to show the whole title, <see cref="TitleGap"/> and every button side by
+    ///         side; zero or less when they fit. A window that won't wrap its title buttons grows its minimum width by this.
+    /// </summary>
+    public float TitleShortfall => _titlePanel.Visible ? _titleRow.NeededWidth - _titleRow.Size.X : 0f;
 
     /// <summary>
     ///     The title; no title and no <see cref="Buttons"/> means no title row.
@@ -231,6 +255,9 @@ public sealed class KsTguiSection : KsSectionPanel
 
         _depth = depth;
         Transparent = depth > 0;
+
+        // Under Baron too, a nested section lets the outer body show rather than darkening it a second time.
+        BaronColor = depth > 0 ? null : BaronBody;
         if (depth > 0)
             _titlePanel.AddStyleClass(StyleClassNestedTitle);
         else
@@ -361,8 +388,18 @@ public sealed class KsTguiSection : KsSectionPanel
             AddChild(buttons);
         }
 
+        /// <summary>
+        ///     How wide the row must be for the whole title, <see cref="TitleGap"/> and the buttons, as of the last measure.
+        /// </summary>
+        public float NeededWidth { get; private set; }
+
         protected override Vector2 MeasureOverride(Vector2 availableSize)
         {
+            _buttons.Measure(new Vector2(float.PositiveInfinity, float.PositiveInfinity));
+            var buttonsWidth = _buttons.DesiredSize.X;
+            _label.Measure(new Vector2(float.PositiveInfinity, availableSize.Y));
+            NeededWidth = _label.DesiredSize.X + (buttonsWidth > 0f ? TitleGap + buttonsWidth : 0f);
+
             _buttons.Measure(new Vector2(availableSize.X, float.PositiveInfinity));
             _label.Measure(new Vector2(MathF.Max(0f, availableSize.X - _buttons.DesiredSize.X), availableSize.Y));
             return new Vector2(_label.DesiredSize.X + _buttons.DesiredSize.X, _label.DesiredSize.Y);

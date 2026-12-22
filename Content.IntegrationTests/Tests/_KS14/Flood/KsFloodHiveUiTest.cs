@@ -1,0 +1,223 @@
+using System.Linq;
+using System.Text;
+using Content.Client._KS14.Flood.Hive;
+using Content.Client._KS14.Flood.Overseer;
+using Content.Client.Popups;
+using Content.IntegrationTests.Tests.Interaction;
+using Content.Server._KS14.Flood.Hive;
+using Content.Shared._KS14.Flood.Forms;
+using Content.Shared._KS14.Flood.Hive;
+using Content.Shared.Mobs;
+using Content.Shared.Mobs.Systems;
+using Robust.Client.Graphics;
+using Robust.Client.ResourceManagement;
+using Robust.Client.UserInterface;
+using Robust.Client.UserInterface.Controls;
+using Robust.Shared.GameObjects;
+using Robust.Shared.Input;
+using Robust.Shared.Localization;
+using Robust.Shared.Prototypes;
+
+namespace Content.IntegrationTests.Tests._KS14.Flood;
+
+[TestFixture]
+[TestOf(typeof(KsFloodHiveUiSystem))]
+public sealed class KsFloodHiveUiTest : InteractionTest
+{
+    private static readonly EntProtoId Constructor = "KsFloodConstructor";
+
+    private readonly EntProtoId _formless = "KsFloodHivePanelFormless";
+
+    [TestPrototypes]
+    private const string Prototypes = @"
+- type: entity
+  id: KsFloodHivePanelFormless
+  components:
+  - type: UserInterface
+    interfaces:
+      enum.KsFloodUiKey.Hive:
+        type: KsFloodHiveBoundUserInterface
+";
+
+    protected override string PlayerPrototype => "KsFloodOverseer";
+
+    private KsFloodHiveWindow Window()
+        => Client.ResolveDependency<IUserInterfaceManager>().WindowRoot.Children.OfType<KsFloodHiveWindow>().Single();
+
+    private string Counts()
+        => Window().FindControl<RichTextLabel>("Counts").GetMessage() ?? string.Empty;
+
+    private async Task SetOpen(bool open)
+    {
+        await Server.WaitPost(() =>
+        {
+            var userInterfaceSystem = SEntMan.System<SharedUserInterfaceSystem>();
+            if (open)
+                userInterfaceSystem.OpenUi(SPlayer, KsFloodUiKey.Hive, SPlayer);
+            else
+                userInterfaceSystem.CloseUi(SPlayer, KsFloodUiKey.Hive, SPlayer);
+        });
+        await RunTicks(10);
+    }
+
+    [Test]
+    public async Task PanelShowsTheHiveAsSoonAsItOpens()
+    {
+        await SetOpen(true);
+
+        // Wait for a count, so that the next periodic one is most of an interval away.
+        for (var attempt = 0; attempt < 100 && Counts().Length == 0; attempt++)
+            await RunTicks(1);
+
+        Assert.That(Counts(), Is.Not.Empty, "The panel got no report at all.");
+
+        await SetOpen(false);
+        await SetOpen(true);
+        await Client.WaitAssertion(() =>
+            Assert.That(Counts(), Is.Not.Empty, "A hive panel should not be blank until the next census."));
+    }
+
+    [Test]
+    public async Task PanelTracksStageProgressWithoutReplacingADraft()
+    {
+        const string draft = "protect the east vents";
+        await SetOpen(true);
+        await Client.WaitPost(() => Window().FindControl<LineEdit>("Input").Text = draft);
+
+        var tiles = 0;
+        var hosts = 0;
+        await Server.WaitPost(() =>
+        {
+            var hiveSystem = SEntMan.System<KsFloodHiveSystem>();
+            var first = hiveSystem.GetState().Stages[0];
+            tiles = first.Carpet;
+            hosts = first.InfectedHosts;
+            hiveSystem.RequestCensus();
+        });
+        await RunTicks(10);
+        await Client.WaitAssertion(() =>
+        {
+            var expected = Client.ResolveDependency<ILocalizationManager>().GetString("ks-flood-stage-remaining",
+                ("stage", 1), ("tiles", tiles), ("hosts", hosts));
+            Assert.That(Window().FindControl<RichTextLabel>("NextStage").GetMessage(), Is.EqualTo(expected));
+        });
+
+        await Server.WaitPost(() =>
+        {
+            var hiveSystem = SEntMan.System<KsFloodHiveSystem>();
+            var total = hiveSystem.GetState().Stages[^1].InfectedHosts;
+            for (var i = 0; i < total; i++)
+                hiveSystem.AddInfectedHost();
+
+            hiveSystem.RequestCensus();
+        });
+        await RunTicks(10);
+        await Client.WaitAssertion(() =>
+        {
+            var expected = Client.ResolveDependency<ILocalizationManager>().GetString("ks-flood-stage-complete");
+            Assert.That(Window().FindControl<RichTextLabel>("NextStage").GetMessage(), Is.EqualTo(expected));
+            Assert.That(Window().FindControl<LineEdit>("Input").Text, Is.EqualTo(draft));
+        });
+    }
+
+    [TestCase("KsFloodCombat", "ks-flood-help-combat")]
+    [TestCase("KsFloodStalker", "ks-flood-help-stalker")]
+    [TestCase("KsFloodVanguard", "ks-flood-help-vanguard")]
+    public async Task CombatFormsHaveDistinctGuidance(string prototypeId, string helpKey)
+    {
+        await SetOpen(true);
+        await Client.WaitAssertion(() =>
+        {
+            var window = Window();
+            window.SetForm(KsFloodFormKind.Combat, prototypeId);
+            var expected = Client.ResolveDependency<ILocalizationManager>().GetString(helpKey);
+            Assert.That(window.FindControl<RichTextLabel>("Role").GetMessage(), Is.EqualTo(expected));
+            Assert.That(window.FindControl<BoxContainer>("Editor").Visible, Is.False);
+        });
+    }
+
+    [Test]
+    public async Task PanelKeepsReportingToADeadMember()
+    {
+        await SetOpen(true);
+        await Server.WaitPost(() => SEntMan.System<MobStateSystem>().ChangeMobState(SPlayer, MobState.Dead));
+        await RunSeconds(2);
+        var before = Counts();
+
+        await Server.WaitPost(() => SEntMan.SpawnEntity(Constructor, SEntMan.GetCoordinates(PlayerCoords)));
+        await RunSeconds(2);
+        await Client.WaitAssertion(() =>
+            Assert.That(Counts(), Is.Not.EqualTo(before), "A dead member's open panel should not freeze."));
+    }
+
+    [Test]
+    public async Task EnterSubmitsTheDirective()
+    {
+        const string directive = "hold the chapel";
+        await SetOpen(true);
+        var input = Window().FindControl<LineEdit>("Input");
+        await Client.WaitPost(() => input.Text = directive);
+        await Client.WaitPost(() => input.GrabKeyboardFocus());
+        await ClickControl(input, EngineKeyFunctions.TextSubmit);
+        await RunTicks(5);
+
+        await Server.WaitAssertion(() =>
+            Assert.That(SEntMan.System<KsFloodHiveSystem>().GetState().Directive, Is.EqualTo(directive)));
+    }
+
+    [Test]
+    public async Task DirectiveWithinTheCooldownIsAnswered()
+    {
+        await SetOpen(true);
+        await Client.WaitPost(() =>
+        {
+            var userInterfaceSystem = CEntMan.System<SharedUserInterfaceSystem>();
+            var playerUid = ClientSession!.AttachedEntity!.Value;
+            foreach (var text in new[] { "first", "second" })
+                userInterfaceSystem.ClientSendUiMessage(playerUid, KsFloodUiKey.Hive, new KsFloodDirectiveMessage(text));
+        });
+        await RunTicks(10);
+
+        await Server.WaitAssertion(() =>
+            Assert.That(SEntMan.System<KsFloodHiveSystem>().GetState().Directive, Is.EqualTo("first")));
+        await Client.WaitAssertion(() =>
+        {
+            var expected = Client.ResolveDependency<ILocalizationManager>().GetString("ks-flood-directive-cooldown");
+            Assert.That(CEntMan.System<PopupSystem>().WorldLabels.Select(label => label.Text),
+                Has.Some.StartsWith(expected), "A directive dropped by the cooldown should say so.");
+        });
+    }
+
+    [Test]
+    public async Task PanelOpensOnAnEntityWithoutAForm()
+    {
+        EntityUid panel = default;
+        await Server.WaitPost(() => panel = SEntMan.SpawnEntity(_formless, SEntMan.GetCoordinates(PlayerCoords)));
+        // The client has to know the entity before it opens, or it opens its interface twice.
+        await RunTicks(5);
+        await Server.WaitPost(() => SEntMan.System<SharedUserInterfaceSystem>().OpenUi(panel, KsFloodUiKey.Hive, SPlayer));
+        await RunTicks(5);
+
+        await Client.WaitAssertion(() => Assert.That(Window().IsOpen));
+    }
+
+    [Test]
+    public async Task OverlayFontHasEveryMarker()
+    {
+        await Client.WaitAssertion(() =>
+        {
+            var font = new VectorFont(
+                Client.ResolveDependency<IResourceCache>().GetResource<FontResource>(KsFloodOverlay.FontPath), 11);
+            string[] markers =
+            [
+                KsFloodOverlay.ViewMarker, KsFloodOverlay.RallyMarker, KsFloodOverlay.AttackMarker,
+                KsFloodOverlay.HeldTimer,
+            ];
+            foreach (var rune in string.Concat(markers).EnumerateRunes())
+            {
+                Assert.That(font.GetCharMetrics(rune, 1f, fallback: false), Is.Not.Null,
+                    $"The overlay's font has no glyph for U+{rune.Value:X4}.");
+            }
+        });
+    }
+}

@@ -65,6 +65,9 @@ public sealed partial class NPCUtilitySystem : EntitySystem
     [Dependency] private EntityQuery<PuddleComponent> _puddleQuery = default!;
     [Dependency] private SystemCollectionHookManager _collectionHook = default!; // KS14: ANK
     [Dependency] private ItemSlotsSystem _itemSlotsSystem = default!; // KS14: ANK
+    [Dependency] private Content.Shared._KS14.Planet.KsPlanetWrapSystem _ksPlanetWrap = default!; // KS14
+    [Dependency] private Content.Server._KS14.NPC.Melee.KsNpcMeleeWeaponSystem _ksNpcMeleeWeaponSystem = default!; // KS14
+    private readonly List<System.Numerics.Vector2> _ksSearchCentres = new(); // KS14
 
     public override void Initialize()
     {
@@ -143,12 +146,14 @@ public sealed partial class NPCUtilitySystem : EntitySystem
         var results = new Dictionary<EntityUid, float>();
         var highestScore = 0f;
 
+        blackboard.TryGetValue<EntityUid>(KsPreferredTargetKey, out var ksPreferredUid, EntityManager); // KS14
+
         foreach (var ent in ents)
         {
             if (results.Count > weh.Limit)
                 break;
 
-            var score = 1f;
+            var score = !ksPreferredUid.IsValid() || ent == ksPreferredUid ? 1f : KsUnpreferredWeight; // KS14: 1f -> less for all but a preferred target
 
             foreach (var con in weh.Considerations)
             {
@@ -289,7 +294,8 @@ public sealed partial class NPCUtilitySystem : EntitySystem
                 {
                     if (!blackboard.TryGetValue(NPCBlackboard.ActiveHand, out string? activeHand, EntityManager) ||
                         !_hands.TryGetHeldItem(owner, activeHand, out var heldEntity) ||
-                        !_itemSlotsSystem.TryGetSlot(heldEntity.Value, SharedGunSystem.MagazineSlot, out var magazineSlot)) // KS14: ANK: use itemslot
+                        !TryComp<ItemSlotsComponent>(heldEntity.Value, out var heldSlotsComponent) || // KS14: a held melee weapon has no slots: resolving them would log an error
+                        !_itemSlotsSystem.TryGetSlot(heldEntity.Value, SharedGunSystem.MagazineSlot, out var magazineSlot, heldSlotsComponent)) // KS14: ANK: use itemslot
                     {
                         return 0f;
                     }
@@ -311,8 +317,7 @@ public sealed partial class NPCUtilitySystem : EntitySystem
                         return 0f;
                     }
 
-                    if (!targetXform.Coordinates.TryDistance(EntityManager, _transform, xform.Coordinates,
-                            out var distance))
+                    if (!_ksPlanetWrap.TryDistance(targetXform.Coordinates, xform.Coordinates, out var distance)) // KS14: targetXform.Coordinates.TryDistance(EntityManager, _transform, xform.Coordinates, out var distance)
                     {
                         return 0f;
                     }
@@ -372,7 +377,7 @@ public sealed partial class NPCUtilitySystem : EntitySystem
                         currentTarget == targetUid &&
                         TryComp(owner, out TransformComponent? xform) &&
                         TryComp(targetUid, out TransformComponent? targetXform) &&
-                        xform.Coordinates.TryDistance(EntityManager, _transform, targetXform.Coordinates, out var distance) &&
+                        _ksPlanetWrap.TryDistance(xform.Coordinates, targetXform.Coordinates, out var distance) /* KS14: the short way round a wrapping planet */ &&
                         distance <= radius + bufferRange)
                     {
                         return 1f;
@@ -396,6 +401,10 @@ public sealed partial class NPCUtilitySystem : EntitySystem
                 {
                     if (TryComp<MeleeWeaponComponent>(targetUid, out var melee))
                     {
+                        // KS14 start: optional minimum damage for NPCs with strong natural attacks.
+                        if (_ksNpcMeleeWeaponSystem.TryScorePickup(owner, (targetUid, melee), out var ksScore))
+                            return ksScore;
+                        // KS14 end
                         return melee.Damage.GetTotal().Float() * melee.AttackRate / 100f;
                     }
 
@@ -478,7 +487,15 @@ public sealed partial class NPCUtilitySystem : EntitySystem
                     }
 
                     _entitySet.Clear();
-                    _lookup.GetEntitiesInRange(compZero.Component.GetType(), mapPos, vision, _entitySet);
+                    // KS14 Start: on a wrapping planet, also what stands just across the seam
+                    // _lookup.GetEntitiesInRange(compZero.Component.GetType(), mapPos, vision, _entitySet);
+                    _ksPlanetWrap.SearchCentres(mapPos.MapId, mapPos.Position, vision, _ksSearchCentres);
+
+                    foreach (var ksCentre in _ksSearchCentres)
+                    {
+                        _lookup.GetEntitiesInRange(compZero.Component.GetType(), new Robust.Shared.Map.MapCoordinates(ksCentre, mapPos.MapId), vision, _entitySet);
+                    }
+                    // KS14 End
 
                     foreach (var comp in _entitySet)
                     {

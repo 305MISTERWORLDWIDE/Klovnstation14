@@ -1,0 +1,358 @@
+#nullable enable
+using System.Collections.Generic;
+using System.Linq;
+using System.Numerics;
+using Content.Server.NPC.HTN;
+using Content.Shared.Buckle;
+using Content.Shared.CombatMode;
+using Content.Shared.Weapons.Melee;
+using Content.IntegrationTests.Tests.Interaction;
+using Content.Shared.Movement.Components;
+using Content.Shared.Movement.Systems;
+using Content.Shared.Mind;
+using Content.Shared.Station.Components;
+using Content.Shared.Actions;
+using Content.Shared.Actions.Components;
+using Content.Shared._KS14.Flood.Forms;
+using Content.Shared._KS14.Flood.Overseer;
+using Content.Shared._KS14.Flood.Biomass;
+using Content.Shared._KS14.Flood.Hive;
+using Content.Shared._KS14.Flood.Infection;
+using Robust.Shared;
+using Robust.Shared.Configuration;
+using Robust.Shared.GameObjects;
+using Robust.Shared.Maths;
+using Robust.Shared.Prototypes;
+
+namespace Content.IntegrationTests.Tests._KS14.Flood;
+
+public abstract class KsFloodActionTest : InteractionTest
+{
+    [SetUp]
+    public override async Task Setup()
+    {
+        await base.Setup();
+        // InteractionTest starts on map coordinates. The outbreak spawner
+        // attaches its winner to the grid, including a scout without physics.
+        await Server.WaitPost(() => Transform.AttachToGridOrMap(SPlayer));
+        await RunTicks(5);
+    }
+
+    protected async Task RequestAction(Func<BaseActionEvent?, bool> matches)
+    {
+        NetEntity action = default;
+        await Server.WaitAssertion(() =>
+        {
+            var actions = SEntMan.System<SharedActionsSystem>();
+            var granted = actions.GetActions(SPlayer).Single(a => matches(actions.GetEvent(a.Owner)));
+            action = SEntMan.GetNetEntity(granted.Owner);
+        });
+        await Client.WaitPost(() => CEntMan.RaisePredictiveEvent(new RequestPerformActionEvent(action)));
+        await RunTicks(15);
+    }
+}
+
+[TestOf(typeof(KsSharedFloodFormSystem))]
+public sealed class KsFloodPredictionTest : KsFloodActionTest
+{
+    protected override string PlayerPrototype => "KsFloodConstructor";
+
+    private static NetEntity[] Floors(IEntityManager entities)
+    {
+        var floors = new List<NetEntity>();
+        var query = entities.AllEntityQueryEnumerator<KsFloodCarpetComponent>();
+        while (query.MoveNext(out var uid, out _))
+        {
+            if (!entities.IsQueuedForDeletion(uid))
+                floors.Add(entities.GetNetEntity(uid));
+        }
+
+        return floors.ToArray();
+    }
+
+    private static int CountTraps(IEntityManager entities)
+    {
+        var count = 0;
+        var query = entities.AllEntityQueryEnumerator<KsFloodSporeTrapComponent>();
+        while (query.MoveNext(out var uid, out _))
+        {
+            if (!entities.IsQueuedForDeletion(uid))
+                count++;
+        }
+
+        return count;
+    }
+
+    [Test]
+    public async Task SporeDensityLimitReconcilesWithoutConsumingCooldown()
+    {
+        EntityUid first = default;
+        NetEntity action = default;
+        await Server.WaitAssertion(() =>
+        {
+            var grid = MapData.Grid;
+            var tile = MapSystem.TileIndicesFor(grid, grid.Comp, SEntMan.GetComponent<TransformComponent>(SPlayer).Coordinates);
+            for (var x = 1; x <= 2; x++)
+            {
+                var nearby = tile + new Vector2i(x, 0);
+                MapSystem.SetTile(grid, nearby, MapData.Tile.Tile);
+                var trap = SEntMan.SpawnAtPosition("KsFloodSpores", MapSystem.GridTileToLocal(grid, grid.Comp, nearby));
+                if (x == 1)
+                    first = trap;
+            }
+
+            var actions = SEntMan.System<SharedActionsSystem>();
+            action = SEntMan.GetNetEntity(actions.GetActions(SPlayer).Single(a =>
+                actions.GetEvent(a.Owner) is KsFloodBuildActionEvent { Prototype.Id: "KsFloodSpores" }).Owner);
+        });
+        await RunTicks(15);
+
+        // Both peers know about the anchored traps. A rejected action must
+        // leave the cooldown free, rather than predicting a third trap.
+        await RequestAction(ev => ev is KsFloodBuildActionEvent { Prototype.Id: "KsFloodSpores" });
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(CountTraps(SEntMan), Is.EqualTo(2));
+            Assert.That(SEntMan.System<SharedActionsSystem>().IsCooldownActive(
+                SEntMan.GetComponent<ActionComponent>(SEntMan.GetEntity(action))), Is.False);
+        });
+        await Client.WaitAssertion(() =>
+        {
+            Assert.That(CountTraps(CEntMan), Is.EqualTo(2));
+            Assert.That(CEntMan.System<SharedActionsSystem>().IsCooldownActive(
+                CEntMan.GetComponent<ActionComponent>(CEntMan.GetEntity(action))), Is.False);
+        });
+
+        await Server.WaitPost(() => SEntMan.DeleteEntity(first));
+        await RunTicks(15);
+        await RequestAction(ev => ev is KsFloodBuildActionEvent { Prototype.Id: "KsFloodSpores" });
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(CountTraps(SEntMan), Is.EqualTo(2));
+            Assert.That(SEntMan.System<SharedActionsSystem>().IsCooldownActive(
+                SEntMan.GetComponent<ActionComponent>(SEntMan.GetEntity(action))), Is.True);
+        });
+        await Client.WaitAssertion(() =>
+        {
+            Assert.That(CountTraps(CEntMan), Is.EqualTo(2));
+            Assert.That(CEntMan.System<SharedActionsSystem>().IsCooldownActive(
+                CEntMan.GetComponent<ActionComponent>(CEntMan.GetEntity(action))), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task RepeatedFloorInputReconcilesToOneServerFloor()
+    {
+        var config = Client.ResolveDependency<IConfigurationManager>();
+        await Client.WaitPost(() => config.SetCVar(CVars.NetPredictTickBias, 4));
+        await RunTicks(5);
+
+        NetEntity action = default;
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(Floors(SEntMan), Is.Empty);
+            var actions = SEntMan.System<SharedActionsSystem>();
+            var floor = actions.GetActions(SPlayer).Single(a =>
+                actions.GetEvent(a.Owner) is KsFloodBuildActionEvent { Prototype.Id: "KsFloodFloor" });
+            action = SEntMan.GetNetEntity(floor.Owner);
+        });
+
+        await Client.WaitPost(() =>
+        {
+            CEntMan.RaisePredictiveEvent(new RequestPerformActionEvent(action));
+            CEntMan.RaisePredictiveEvent(new RequestPerformActionEvent(action));
+        });
+
+        var predicted = false;
+        for (var i = 0; i < 15; i++)
+        {
+            await RunTicks(1);
+            await Client.WaitAssertion(() =>
+            {
+                var floors = Floors(CEntMan);
+                Assert.That(floors.Length, Is.LessThanOrEqualTo(1));
+                if (floors.Length == 1 && floors[0].IsClientSide())
+                {
+                    var component = CEntMan.GetComponent<ActionComponent>(CEntMan.GetEntity(action));
+                    Assert.That(CEntMan.System<SharedActionsSystem>().IsCooldownActive(component), Is.True);
+                    predicted = true;
+                }
+            });
+        }
+
+        Assert.That(predicted, Is.True, "Expected a local floor before server reconciliation.");
+        NetEntity authoritative = default;
+        await Server.WaitAssertion(() => authoritative = Floors(SEntMan).Single());
+        await Client.WaitAssertion(() => Assert.That(Floors(CEntMan).Single(), Is.EqualTo(authoritative)));
+    }
+}
+
+[TestOf(typeof(KsSharedFloodFormSystem))]
+public sealed class KsFloodOverseerTest : KsFloodActionTest
+{
+    protected override string PlayerPrototype => "KsFloodOverseer";
+
+    private Task RequestView()
+        => RequestAction(action => action is KsFloodViewActionEvent);
+
+    [Test]
+    public async Task ViewNeedsCarpetAndReturnsControlWhenItBurns()
+    {
+        await RequestView();
+        await Server.WaitAssertion(() =>
+            Assert.That(SEntMan.GetComponent<KsFloodOverseerComponent>(SPlayer).View, Is.Null));
+
+        await RequestAction(action => action is KsFloodBuildActionEvent { Prototype.Id: "KsFloodFloor" });
+        await RequestView();
+        EntityUid eye = default;
+        await Server.WaitAssertion(() =>
+        {
+            var view = SEntMan.GetComponent<KsFloodOverseerComponent>(SPlayer).View;
+            Assert.That(view, Is.Not.Null);
+            eye = view!.Value;
+            Assert.That(SEntMan.GetComponent<EyeComponent>(SPlayer).Target, Is.EqualTo(eye));
+            Assert.That(SEntMan.GetComponent<RelayInputMoverComponent>(SPlayer).RelayEntity, Is.EqualTo(eye));
+            var query = SEntMan.EntityQueryEnumerator<KsFloodCarpetComponent>();
+            while (query.MoveNext(out var uid, out _))
+                SEntMan.QueueDeleteEntity(uid);
+        });
+
+        await RunTicks(Server.Timing.TickRate);
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(SEntMan.EntityExists(eye), Is.False);
+            Assert.That(SEntMan.GetComponent<EyeComponent>(SPlayer).Target, Is.Null);
+            Assert.That(SEntMan.HasComponent<RelayInputMoverComponent>(SPlayer), Is.False);
+        });
+    }
+
+    [Test]
+    public async Task HivePanelOpensOnBothPeers()
+    {
+        await RequestAction(action => action is KsFloodHiveActionEvent);
+        await Server.WaitAssertion(() =>
+            Assert.That(SEntMan.System<SharedUserInterfaceSystem>().IsUiOpen(SPlayer, KsFloodUiKey.Hive, SPlayer), Is.True));
+        await Client.WaitAssertion(() =>
+            Assert.That(CEntMan.System<SharedUserInterfaceSystem>().IsUiOpen(CPlayer, KsFloodUiKey.Hive, CPlayer), Is.True));
+    }
+}
+
+[TestOf(typeof(KsSharedFloodFormSystem))]
+public sealed class KsFloodScoutTest : KsFloodActionTest
+{
+    protected override string PlayerPrototype => "KsFloodScout";
+
+    private readonly EntProtoId _scoutPrototype = "KsFloodScout";
+
+    [Test]
+    public async Task ClientStepsOnlyItsOwnView()
+    {
+        NetEntity other = default;
+        await Server.WaitPost(() =>
+        {
+            var mapSystem = SEntMan.System<SharedMapSystem>();
+            var gridUid = MapData.Grid.Owner;
+            var centre = mapSystem.TileIndicesFor(gridUid, MapData.Grid.Comp, SEntMan.GetComponent<TransformComponent>(SPlayer).Coordinates);
+            for (var x = -1; x <= 1; x++)
+            for (var y = -1; y <= 1; y++)
+                mapSystem.SetTile(gridUid, MapData.Grid.Comp, centre + new Vector2i(x, y), MapData.Tile.Tile);
+            other = SEntMan.GetNetEntity(SEntMan.SpawnEntity(_scoutPrototype, SEntMan.GetComponent<TransformComponent>(SPlayer).Coordinates));
+        });
+        await RunTicks(10);
+
+        await Client.WaitAssertion(() =>
+        {
+            var ownUid = ClientSession!.AttachedEntity!.Value;
+            var otherUid = CEntMan.GetEntity(other);
+            var ownStart = CEntMan.GetComponent<TransformComponent>(ownUid).LocalPosition;
+            var otherStart = CEntMan.GetComponent<TransformComponent>(otherUid).LocalPosition;
+            foreach (var uid in new[] { ownUid, otherUid })
+                CEntMan.GetComponent<InputMoverComponent>(uid).HeldMoveButtons = MoveButtons.Right;
+
+            CEntMan.System<Content.Client._KS14.Flood.Overseer.KsFloodViewSystem>().Update(0f);
+
+            Assert.That(CEntMan.GetComponent<TransformComponent>(ownUid).LocalPosition, Is.Not.EqualTo(ownStart));
+            Assert.That(CEntMan.GetComponent<TransformComponent>(otherUid).LocalPosition, Is.EqualTo(otherStart),
+                "A client must not step another player's view.");
+        });
+    }
+
+    [Test]
+    public async Task PlacementRequiresAStationAndTransfersTheScout()
+    {
+        await Server.WaitPost(() =>
+        {
+            var minds = SEntMan.System<SharedMindSystem>();
+            minds.TransferTo(minds.CreateMind(ServerSession.UserId), SPlayer);
+        });
+
+        await RequestAction(action => action is KsFloodPlaceActionEvent);
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(ServerSession.AttachedEntity, Is.EqualTo(SPlayer));
+            SEntMan.AddComponent<StationMemberComponent>(MapData.GridCoords.EntityId).Station = MapData.MapUid;
+        });
+
+        await RequestAction(action => action is KsFloodPlaceActionEvent);
+        NetEntity leader = default;
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(SEntMan.EntityExists(SPlayer), Is.False);
+            var body = ServerSession.AttachedEntity!.Value;
+            Assert.That(SEntMan.GetComponent<KsFloodFormComponent>(body).Form, Is.EqualTo(KsFloodFormKind.Overseer));
+            leader = SEntMan.GetNetEntity(body);
+            var query = SEntMan.EntityQueryEnumerator<KsFloodCarpetComponent>();
+            Assert.That(query.MoveNext(out _, out _), Is.True);
+        });
+        await Client.WaitAssertion(() =>
+            Assert.That(ClientSession.AttachedEntity, Is.EqualTo(CEntMan.GetEntity(leader))));
+    }
+}
+
+[TestOf(typeof(KsSharedFloodFormSystem))]
+public sealed class KsFloodHostPredictionTest : KsFloodActionTest
+{
+    protected override string PlayerPrototype => "MobHuman";
+
+    [Test]
+    public async Task ResistInputReconcilesTheLatchOnBothPeers()
+    {
+        EntityUid infector = default;
+        NetEntity networkInfector = default;
+        await Server.WaitAssertion(() =>
+        {
+            var position = SEntMan.GetComponent<TransformComponent>(SPlayer).Coordinates;
+            infector = SEntMan.SpawnAtPosition("KsFloodInfector", position.Offset(new Vector2(0.4f, 0f)));
+            networkInfector = SEntMan.GetNetEntity(infector);
+            SEntMan.RemoveComponent<HTNComponent>(infector);
+            SEntMan.System<SharedCombatModeSystem>().SetInCombatMode(infector, true);
+            var weapon = SEntMan.GetComponent<MeleeWeaponComponent>(infector);
+            Assert.That(SEntMan.System<SharedMeleeWeaponSystem>().AttemptLightAttack(
+                infector, infector, weapon, SPlayer), Is.True);
+            Assert.That(SEntMan.System<SharedBuckleSystem>().IsBuckled(infector), Is.True);
+        });
+
+        await RunTicks(5);
+        await Client.WaitAssertion(() =>
+        {
+            Assert.That(CEntMan.HasComponent<KsFloodHostComponent>(CPlayer), Is.True);
+            Assert.That(CEntMan.System<SharedBuckleSystem>().IsBuckled(CEntMan.GetEntity(networkInfector)), Is.True);
+        });
+
+        await RequestAction(action => action is KsFloodResistActionEvent);
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(SEntMan.HasComponent<KsFloodHostComponent>(SPlayer), Is.False);
+            Assert.That(SEntMan.System<SharedBuckleSystem>().IsBuckled(infector), Is.False);
+            Assert.That(SEntMan.GetComponent<KsFloodInfectorComponent>(infector).Host, Is.Null);
+        });
+
+        await Client.WaitAssertion(() =>
+        {
+            Assert.That(CEntMan.HasComponent<KsFloodHostComponent>(CPlayer), Is.False);
+            Assert.That(CEntMan.System<SharedBuckleSystem>().IsBuckled(CEntMan.GetEntity(networkInfector)), Is.False);
+            var actions = CEntMan.System<SharedActionsSystem>();
+            Assert.That(actions.GetActions(CPlayer).Any(a => actions.GetEvent(a.Owner) is KsFloodResistActionEvent), Is.False);
+        });
+    }
+}

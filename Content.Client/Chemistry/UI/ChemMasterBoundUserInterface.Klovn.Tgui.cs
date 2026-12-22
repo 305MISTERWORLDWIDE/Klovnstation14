@@ -7,26 +7,27 @@ using Robust.Client.UserInterface;
 
 namespace Content.Client.Chemistry.UI;
 
-// The tgui-styled window, picked in place of the stock one when the theme is on.
+// The tgui-styled window, picked in place of the stock one.
 public sealed partial class ChemMasterBoundUserInterface
 {
     [ViewVariables]
     private KsTguiChemMasterWindow? _ksTguiWindow;
 
     /// <summary>
-    ///     Opens the tgui window and wires its buttons to the same messages as the stock one. False when the theme is off.
+    ///     Opens the tgui window and wires its buttons to the same messages as the stock one. False leaves the stock window to the caller.
     /// </summary>
-    private bool TryOpenKsTgui()
+    private bool KsTryOpenTgui()
     {
-        if (!KsTguiTheme.ReadEnabled())
+        if (!KsTguiTheme.UsePortedWindows())
             return false;
 
         var window = this.CreateWindow<KsTguiChemMasterWindow>();
         _ksTguiWindow = window;
         window.Title = EntMan.GetComponent<MetaDataComponent>(Owner).EntityName;
 
-        window.OnInputEjectPressed += message => SendMessage(message);
-        window.OnOutputEjectPressed += message => SendMessage(message);
+        // Predicted: the slot's sound plays for the user from their client, and the server's leaves them out.
+        window.OnInputEjectPressed += message => SendPredictedMessage(message);
+        window.OnOutputEjectPressed += message => SendPredictedMessage(message);
         window.OnModePressed += mode => SendMessage(new ChemMasterSetModeMessage(mode));
         window.OnCreatePillsPressed += (dosage, number, label) => SendMessage(new ChemMasterCreatePillsMessage(dosage, number, label));
         window.OnCreateBottlePressed += (dosage, label) => SendMessage(new ChemMasterOutputToBottleMessage(dosage, label));
@@ -35,6 +36,10 @@ public sealed partial class ChemMasterBoundUserInterface
         window.OnPillTypePressed += pillType => SendMessage(new ChemMasterSetPillTypeMessage(pillType));
         window.OnReagentButtonPressed += (id, amount, isBuffer) => SendMessage(new ChemMasterReagentAmountButtonMessage(id, amount, isBuffer));
         window.OnToggleValveButtonPressed += () => SendMessage(new ChemMasterToggleValveMessage());
+        window.OnRemember += KsRemember;
+        window.OnRelabel += KsRelabel;
+        if (KsGetRelabelMaxLength() is { } maxLength)
+            window.SetRelabelMaxLength(maxLength);
         return true;
     }
 }
